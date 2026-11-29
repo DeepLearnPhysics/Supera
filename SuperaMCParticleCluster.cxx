@@ -1600,6 +1600,12 @@ namespace larcv {
         part.last_step(last_pt.x, last_pt.y, last_pt.z, last_pt.t);
     }
 
+    // Snapshot of track ID -> output PARTICLE index, taken before trackid2output is reused below
+    // for group bookkeeping (group roots, LEScatter orphans get group ids); used by the optional
+    // TrackID2OutputLabel product.
+    std::vector<int> trackid2particle;
+    if (!_trackid2output_label.empty()) trackid2particle = trackid2output;
+
     // Set particle ancestory information
     LARCV_INFO() << "Setting particle ancestory information" << std::endl;
     this->SetParticleAncestory(meta3d, part_grp_v, trackid2output, output2trackid, mcs_trackid_s);
@@ -2576,20 +2582,20 @@ namespace larcv {
       }
     }
 
-    // Optional: final G4 track ID -> output particle index, resolved as above for deposits of
-    // particles that are not themselves in the output list (walk up the mother chain).
+    // Optional: G4 track ID -> output PARTICLE index (snapshot before group reassignment), with
+    // tracks not in the output list resolved by walking up the mother chain.
     if (!_trackid2output_label.empty()) {
-      const size_t ntrk = trackid2output.size();
+      const size_t ntrk = trackid2particle.size();
       larcv::VoxelSet map_vs;
       for (size_t tid = 0; tid < ntrk; ++tid) {
-        int out = trackid2output[tid];
+        int out = trackid2particle[tid];
         int t = (int)tid;
         for (size_t guard = 0; out < 0 && guard < 1000; ++guard) {
           if (t >= (int)(trackid2index.size()) || trackid2index[t] < 0) break;
           int mother = larmcp_v[trackid2index[t]].Mother();
           if (mother <= 0 || mother == t) break;
           t = mother;
-          if (t < (int)ntrk) out = trackid2output[t];
+          if (t < (int)ntrk) out = trackid2particle[t];
         }
         if (out >= 0) map_vs.emplace((larcv::VoxelID_t)tid, (float)out, false);
       }
@@ -2600,7 +2606,7 @@ namespace larcv {
       auto const& mini_v = have_mini ? LArData<supera::LArMCMiniPart_t>() : no_mini;
       for (auto const& mini : mini_v) {
         size_t tid = mini.TrackID();
-        if (tid < ntrk && trackid2output[tid] >= 0) continue;
+        if (tid < ntrk && trackid2particle[tid] >= 0) continue;
         size_t mother = mini.Mother();
         auto const& vox = map_vs.find((larcv::VoxelID_t)mother);
         if (vox.id() == larcv::kINVALID_VOXELID) continue;
