@@ -17,6 +17,7 @@
 #include "lardata/DetectorInfoServices/DetectorPropertiesService.h"
 
 #include <cmath>
+#include <limits>
 #include <map>
 #include <tuple>
 #include <unordered_map>
@@ -52,9 +53,11 @@ namespace larcv {
     _particle_producer = cfg.get<std::string>("ParticleProducer", "");
     _particle_cluster3d_producer = cfg.get<std::string>("ParticleCluster3DProducer", "");
     _particle_pixel2d_producer = cfg.get<std::string>("ParticlePixel2DProducer", "");
+    _particle_semantics3d_producer = cfg.get<std::string>("ParticleSemantics3DProducer", "");
     _apparent_particle_producer = cfg.get<std::string>("ApparentParticleProducer", "");
     _apply_sce_particles = cfg.get<bool>("ApplySCEToParticles", true);
-    if ((!_particle_cluster3d_producer.empty() || !_particle_pixel2d_producer.empty()) &&
+    if ((!_particle_cluster3d_producer.empty() || !_particle_pixel2d_producer.empty() ||
+         !_particle_semantics3d_producer.empty()) &&
         (_trackid2output_producer.empty() || _particle_producer.empty())) {
       LARCV_CRITICAL() << "Particle outputs need TrackID2OutputProducer and ParticleProducer" << std::endl;
       throw larbys();
@@ -209,21 +212,51 @@ namespace larcv {
 
     // ---- particle-level truth (optional) ----
     const bool do_part3d = !_particle_cluster3d_producer.empty();
+    const bool do_sem3d = !_particle_semantics3d_producer.empty() && !_output3d_producer.empty();
     const bool do_part2d = !_particle_pixel2d_producer.empty();
     const bool do_app_part = !_apparent_particle_producer.empty() && !_trackid2output_producer.empty();
+    // tid2out value: index (track is part of that particle) or -(index + 1) (inherited)
     std::unordered_map<int, int> tid2out;
+    std::vector<int> part_shape;
     size_t n_part = 0;
-    if (do_part3d || do_part2d || do_app_part) {
+    if (do_part3d || do_part2d || do_app_part || do_sem3d) {
       auto const& ev_map = mgr.get_data<larcv::EventSparseTensor2D>(_trackid2output_producer);
       if (!ev_map.as_vector().empty())
         for (auto const& vox : ev_map.as_vector().front().as_vector())
-          tid2out[(int)vox.id()] = (int)vox.value();
-      n_part = mgr.get_data<larcv::EventParticle>(_particle_producer).as_vector().size();
+          tid2out[(int)vox.id()] = (int)std::lround(vox.value());
+      auto const& part_v = mgr.get_data<larcv::EventParticle>(_particle_producer).as_vector();
+      n_part = part_v.size();
+      for (auto const& part : part_v)
+        part_shape.push_back((int)part.shape());
     }
-    auto particle_of = [&](int tid) {
+    auto raw_of = [&](int tid) {
       auto it = tid2out.find(std::abs(tid));
-      return (it == tid2out.end() || it->second >= (int)n_part) ? -1 : it->second;
+      return it == tid2out.end() ? std::numeric_limits<int>::min() : it->second;
     };
+    auto particle_of = [&](int tid) {
+      int v = raw_of(tid);
+      if (v == std::numeric_limits<int>::min()) return -1;
+      int idx = v >= 0 ? v : -v - 1;
+      return idx < (int)n_part ? idx : -1;
+    };
+    // semantic class of a deposit: the particle's shape if the track is part of it. Deposits only
+    // inherited from an ancestor take the ancestor's class if it is electromagnetic (shower,
+    // Michel, delta: part of its cascade), else LE (secondaries around tracks/hadrons, e.g.
+    // de-excitation gammas and neutron-induced Compton electrons).
+    auto semantic_of = [&](int tid) {
+      int v = raw_of(tid);
+      if (v == std::numeric_limits<int>::min()) return -1;
+      int idx = v >= 0 ? v : -v - 1;
+      if (idx >= (int)n_part) return -1;
+      int shape = part_shape[idx];
+      if (v >= 0) return shape;
+      bool em = shape == (int)larcv::kShapeShower || shape == (int)larcv::kShapeMichel ||
+                shape == (int)larcv::kShapeDelta;
+      return em ? shape : (int)larcv::kShapeLEScatter;
+    };
+    // per drift volume: voxel -> (semantic class -> electrons)
+    std::vector<std::unordered_map<larcv::VoxelID_t, std::unordered_map<int, float>>> sem3d(
+      do_sem3d ? _num_vol : 0);
     std::vector<larcv::VoxelSetArray> part3d(do_part3d ? _num_vol : 0);
     for (auto& vsa : part3d)
       vsa.resize(n_part);
@@ -268,13 +301,17 @@ namespace larcv {
             if (vid != larcv::kINVALID_VOXELID) {
               vs3d_ne[_ch_vol[ch]].emplace(vid, ide.numElectrons, true);
               vs3d_e[_ch_vol[ch]].emplace(vid, ide.energy, true);
-              if (do_part3d || do_app_part) {
+              if (do_part3d || do_app_part || do_sem3d) {
                 int out = particle_of(_use_orig_trackid ? ide.origTrackID : ide.trackID);
                 if (do_part3d) {
                   if (out >= 0)
                     part3d[_ch_vol[ch]].writeable_voxel_set(out).emplace(vid, ide.numElectrons, true);
                   else
                     left3d[_ch_vol[ch]].emplace(vid, ide.numElectrons, true);
+                }
+                if (do_sem3d) {
+                  int sem = semantic_of(_use_orig_trackid ? ide.origTrackID : ide.trackID);
+                  if (sem >= 0) sem3d[_ch_vol[ch]][vid][sem] += ide.numElectrons;
                 }
                 if (do_app_part && out >= 0) {
                   size_t k = (size_t)out * _num_vol + (size_t)_ch_vol[ch];
@@ -352,6 +389,24 @@ namespace larcv {
         for (size_t k = 0; k < n_part; ++k)
           ev_cl.writeable_voxel_set(k).emplace(part3d[v].voxel_set(k), false);
         mgr.get_data<larcv::EventSparseTensor3D>(name + "_leftover").set(left3d[v], meta3d);
+      }
+    }
+    if (do_sem3d) {
+      for (size_t v = 0; v < _num_vol; ++v) {
+        larcv::VoxelSet vs_sem;
+        for (auto const& vox : sem3d[v]) {
+          int best = -1;
+          float best_ne = -1.;
+          for (auto const& c : vox.second)
+            if (c.second > best_ne) {
+              best_ne = c.second;
+              best = c.first;
+            }
+          if (best >= 0) vs_sem.emplace(vox.first, (float)best, false);
+        }
+        mgr.get_data<larcv::EventSparseTensor3D>(_particle_semantics3d_producer + "_dv" +
+                                                 std::to_string(v))
+          .set(vs_sem, meta3d);
       }
     }
     if (do_part2d) {

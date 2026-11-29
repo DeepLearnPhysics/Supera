@@ -28,6 +28,11 @@
  *    plus "_dv<N>_leftover" (sparse3d) for charge whose track maps to no particle.
  *  - ParticlePixel2DProducer (sparse2d): per (channel, tick) pixel, the index of the particle that
  *    contributed most electrons.
+ *  - ParticleSemantics3DProducer + "_dv<N>" (sparse3d): per apparent truth voxel, the semantic class
+ *    (larcv ShapeType) carrying most electrons: the particle's shape for deposits of tracks that are
+ *    part of the particle; for deposits only inherited from an ancestor, the ancestor's shape if it
+ *    is electromagnetic (shower/Michel/delta), else kShapeLEScatter (secondaries around tracks and
+ *    hadrons, e.g. Compton electrons from de-excitation gammas).
  *  - ApparentParticleProducer (particle): copy of ParticleProducer with position, end_position,
  *    first_step and last_step moved to apparent coordinates: space-charge shift (if
  *    ApplySCEToParticles), then x from the arrival tick = tick of the point at trigger time +
@@ -72,6 +77,7 @@ namespace larcv {
     std::string _particle_producer;         ///< particle list (e.g. "pcluster")
     std::string _particle_cluster3d_producer;
     std::string _particle_pixel2d_producer;
+    std::string _particle_semantics3d_producer;
     std::string _apparent_particle_producer;
     bool _apply_sce_particles;
     std::string _ref_meta3d_cluster3d;

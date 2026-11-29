@@ -2584,6 +2584,8 @@ namespace larcv {
 
     // Optional: G4 track ID -> output PARTICLE index (snapshot before group reassignment), with
     // tracks not in the output list resolved by walking up the mother chain.
+    // Encoding: value = index for tracks that ARE (part of) an output particle; value = -(index + 1)
+    // for tracks only INHERITED from an ancestor (their deposits are low-energy secondaries).
     if (!_trackid2output_label.empty()) {
       const size_t ntrk = trackid2particle.size();
       larcv::VoxelSet map_vs;
@@ -2597,7 +2599,10 @@ namespace larcv {
           t = mother;
           if (t < (int)ntrk) out = trackid2particle[t];
         }
-        if (out >= 0) map_vs.emplace((larcv::VoxelID_t)tid, (float)out, false);
+        if (out >= 0) {
+          const bool direct = trackid2particle[tid] >= 0;
+          map_vs.emplace((larcv::VoxelID_t)tid, direct ? (float)out : -(float)(out + 1), false);
+        }
       }
       // dropped low-energy particles (MCParticleLite, only if this process is configured with
       // LArMCMiniPartProducer): resolve through their mother
@@ -2610,7 +2615,8 @@ namespace larcv {
         size_t mother = mini.Mother();
         auto const& vox = map_vs.find((larcv::VoxelID_t)mother);
         if (vox.id() == larcv::kINVALID_VOXELID) continue;
-        map_vs.emplace((larcv::VoxelID_t)tid, vox.value(), false);
+        const float mv = vox.value(); // dropped particles are always inherited
+        map_vs.emplace((larcv::VoxelID_t)tid, mv >= 0 ? -(mv + 1.f) : mv, false);
       }
       size_t ncol = ntrk;
       for (auto const& mini : mini_v)
