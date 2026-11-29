@@ -30,6 +30,10 @@ namespace larcv {
   {
     SuperaBase::configure(cfg);
     _output_label = cfg.get<std::string>("OutputLabel");
+    // Optional (default off): store the final Geant4 track ID -> output particle index map as a
+    // 1-row sparse2d (voxel id = track ID, value = index in the output particle list), so other
+    // processes (e.g. SuperaSimChannelImage) can label SimChannel truth with these particles.
+    _trackid2output_label = cfg.get<std::string>("TrackID2OutputLabel", "");
     _ref_meta3d_cluster3d = cfg.get<std::string>("Meta3DFromCluster3D", "mcst");
     _ref_meta3d_tensor3d = cfg.get<std::string>("Meta3DFromTensor3D", "");
     //_masked_true_tensor3d = cfg.get<std::string>("MaskedTrueTensor3D","");
@@ -2570,6 +2574,45 @@ namespace larcv {
           //std::cout<<cryo_id<<" "<<tpc_id<<" "<<plane_id<<" ... " << semantic2d_output.as_vector().size() << " " << semantic2d_output.as_vector().front().meta().id() <<std::endl;
         }
       }
+    }
+
+    // Optional: final G4 track ID -> output particle index, resolved as above for deposits of
+    // particles that are not themselves in the output list (walk up the mother chain).
+    if (!_trackid2output_label.empty()) {
+      const size_t ntrk = trackid2output.size();
+      larcv::VoxelSet map_vs;
+      for (size_t tid = 0; tid < ntrk; ++tid) {
+        int out = trackid2output[tid];
+        int t = (int)tid;
+        for (size_t guard = 0; out < 0 && guard < 1000; ++guard) {
+          if (t >= (int)(trackid2index.size()) || trackid2index[t] < 0) break;
+          int mother = larmcp_v[trackid2index[t]].Mother();
+          if (mother <= 0 || mother == t) break;
+          t = mother;
+          if (t < (int)ntrk) out = trackid2output[t];
+        }
+        if (out >= 0) map_vs.emplace((larcv::VoxelID_t)tid, (float)out, false);
+      }
+      // dropped low-energy particles (MCParticleLite, only if this process is configured with
+      // LArMCMiniPartProducer): resolve through their mother
+      const bool have_mini = !LArDataLabel(supera::LArDataType_t::kLArMCMiniPart_t).empty();
+      static const std::vector<supera::LArMCMiniPart_t> no_mini;
+      auto const& mini_v = have_mini ? LArData<supera::LArMCMiniPart_t>() : no_mini;
+      for (auto const& mini : mini_v) {
+        size_t tid = mini.TrackID();
+        if (tid < ntrk && trackid2output[tid] >= 0) continue;
+        size_t mother = mini.Mother();
+        auto const& vox = map_vs.find((larcv::VoxelID_t)mother);
+        if (vox.id() == larcv::kINVALID_VOXELID) continue;
+        map_vs.emplace((larcv::VoxelID_t)tid, vox.value(), false);
+      }
+      size_t ncol = ntrk;
+      for (auto const& mini : mini_v)
+        ncol = std::max(ncol, (size_t)mini.TrackID() + 1);
+      larcv::ImageMeta map_meta(0., 0., (double)std::max(ncol, (size_t)1), 1., 1,
+                                std::max(ncol, (size_t)1), 0, larcv::kUnitUnknown);
+      auto& ev_map = mgr.get_data<larcv::EventSparseTensor2D>(_trackid2output_label);
+      ev_map.emplace(std::move(map_vs), std::move(map_meta));
     }
 
     // Store output

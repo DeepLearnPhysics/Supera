@@ -100,6 +100,7 @@ namespace larcv {
     std::string _ref_meta3d_tensor3d;
     std::string _ref_meta2d_tensor2d;
     std::string _output_label;
+    std::string _trackid2output_label; ///< optional: write the final G4 track ID -> output particle map
     std::string _masked_true2reco_cluster3d;
     std::string _masked_true_tensor3d;
     bool _use_sed_points;

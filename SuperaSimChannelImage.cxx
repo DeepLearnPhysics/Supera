@@ -2,8 +2,15 @@
 #define __SUPERASIMCHANNELIMAGE_CXX__
 
 #include "SuperaSimChannelImage.h"
+#include "larcv/core/DataFormat/EventParticle.h"
 #include "larcv/core/DataFormat/EventVoxel2D.h"
 #include "larcv/core/DataFormat/EventVoxel3D.h"
+
+#include "larcore/CoreUtils/ServiceUtil.h"
+#include "larcore/Geometry/Geometry.h"
+#include "larcore/Geometry/WireReadout.h"
+#include "larcorealg/Geometry/PlaneGeo.h"
+#include "larevt/SpaceChargeServices/SpaceChargeService.h"
 
 #include "art/Framework/Services/Registry/ServiceHandle.h"
 #include "lardata/DetectorInfoServices/DetectorClocksService.h"
@@ -41,6 +48,25 @@ namespace larcv {
     _truth_plane = cfg.get<int>("TruthPlane", 2);
     _store_trackid = cfg.get<bool>("StoreTrackID", false);
     _use_orig_trackid = cfg.get<bool>("UseOrigTrackID", true);
+    _trackid2output_producer = cfg.get<std::string>("TrackID2OutputProducer", "");
+    _particle_producer = cfg.get<std::string>("ParticleProducer", "");
+    _particle_cluster3d_producer = cfg.get<std::string>("ParticleCluster3DProducer", "");
+    _particle_pixel2d_producer = cfg.get<std::string>("ParticlePixel2DProducer", "");
+    _apparent_particle_producer = cfg.get<std::string>("ApparentParticleProducer", "");
+    _apply_sce_particles = cfg.get<bool>("ApplySCEToParticles", true);
+    if ((!_particle_cluster3d_producer.empty() || !_particle_pixel2d_producer.empty()) &&
+        (_trackid2output_producer.empty() || _particle_producer.empty())) {
+      LARCV_CRITICAL() << "Particle outputs need TrackID2OutputProducer and ParticleProducer" << std::endl;
+      throw larbys();
+    }
+    if (!_particle_cluster3d_producer.empty() && _output3d_producer.empty()) {
+      LARCV_CRITICAL() << "ParticleCluster3DProducer needs Output3DProducer (apparent 3D truth)" << std::endl;
+      throw larbys();
+    }
+    if (!_apparent_particle_producer.empty() && _particle_producer.empty()) {
+      LARCV_CRITICAL() << "ApparentParticleProducer needs ParticleProducer" << std::endl;
+      throw larbys();
+    }
     if (_time_compression < 1) {
       LARCV_CRITICAL() << "TimeCompression must be >= 1" << std::endl;
       throw larbys();
@@ -76,8 +102,9 @@ namespace larcv {
     _ch_x0.assign(_num_channels, 0.);
     _ch_dxdt.assign(_num_channels, 0.);
     _ch_vol.assign(_num_channels, -1);
-    // drift volume key: (cryostat, x at tick 0 rounded to mm, drift direction)
-    std::map<std::tuple<unsigned int, long, int>, int> vol_index;
+    // drift volume key: (cryostat, x at tick 0 rounded to 10 cm, drift direction)
+    auto& vol_index = _vol_index;
+    vol_index.clear();
     int max_plane = -1;
     for (size_t ch = 0; ch < _num_channels; ++ch) {
       auto const wids = wireReadout.ChannelToWire(ch);
@@ -117,6 +144,53 @@ namespace larcv {
     _layout_ready = true;
   }
 
+  // True point -> apparent point, with the same time reference as the SimChannel truth:
+  // optional space-charge shift (LArSoft convention: x - dx, y + dy, z + dz), arrival time at the
+  // truth plane = t + drift distance / drift velocity, tick = TPCTDC2Tick(TPCG4Time2TDC(arrival))
+  // (as for SimChannel TDCs) + TickOffset, then x from that tick exactly as for the truth voxels.
+  larcv::Vertex SuperaSimChannelImage::apparent_vertex(const larcv::Vertex& v, int part,
+                                                       const std::vector<double>& sw,
+                                                       const std::vector<double>& sd) const
+  {
+    double x = v.x(), y = v.y(), z = v.z();
+    if (!std::isfinite(x) || std::abs(x) > 1.e6) return v; // unset / invalid vertex
+    if (_apply_sce_particles) {
+      auto const* sce = lar::providerFrom<spacecharge::SpaceChargeService>();
+      if (sce && sce->EnableSimSpatialSCE()) {
+        auto const off = sce->GetPosOffsets(geo::Point_t{x, y, z});
+        x -= off.X();
+        y += off.Y();
+        z += off.Z();
+      }
+    }
+    auto const* geom = lar::providerFrom<geo::Geometry>();
+    geo::TPCID const tpcid = geom->FindTPCAtPosition(geo::Point_t(x, y, z));
+    if (!tpcid.isValid) return larcv::Vertex(x, y, z, v.t()); // outside the TPCs: SCE only
+    auto const clockData =
+      art::ServiceHandle<detinfo::DetectorClocksService const>()->DataForJob();
+    auto const detp =
+      art::ServiceHandle<detinfo::DetectorPropertiesService const>()->DataForJob(clockData);
+    auto const& wireReadout = art::ServiceHandle<geo::WireReadout>()->Get();
+    geo::PlaneID const pid(tpcid, _truth_plane);
+    double const x0 = detp.ConvertTicksToX(0., pid);
+    double const dxdt = (detp.ConvertTicksToX(1000., pid) - x0) / 1000.;
+    // preferred: the particle's own measured shift in this drift volume
+    if (part >= 0 && !sw.empty()) {
+      auto key = std::make_tuple(pid.Cryostat, std::lround(x0 / 10.), (dxdt > 0. ? 1 : -1));
+      auto it = _vol_index.find(key);
+      if (it != _vol_index.end()) {
+        size_t k = (size_t)part * _num_vol + (size_t)it->second;
+        if (k < sw.size() && sw[k] > 0.) return larcv::Vertex(x + sd[k] / sw[k], y, z, v.t());
+      }
+    }
+    // fallback: clock-based estimate
+    double const drift_cm = std::abs(x - wireReadout.Plane(pid).GetCenter().X());
+    double const arrival_ns = v.t() + drift_cm / detp.DriftVelocity() * 1.e3;
+    double const tick =
+      clockData.TPCTDC2Tick(clockData.TPCG4Time2TDC(arrival_ns)) + _tick_offset;
+    return larcv::Vertex(x0 + dxdt * tick, y, z, v.t());
+  }
+
   bool SuperaSimChannelImage::process(IOManager& mgr)
   {
     SuperaBase::process(mgr);
@@ -132,6 +206,34 @@ namespace larcv {
       else
         meta3d = mgr.get_data<larcv::EventSparseTensor3D>(_ref_meta3d_tensor3d).meta();
     }
+
+    // ---- particle-level truth (optional) ----
+    const bool do_part3d = !_particle_cluster3d_producer.empty();
+    const bool do_part2d = !_particle_pixel2d_producer.empty();
+    const bool do_app_part = !_apparent_particle_producer.empty() && !_trackid2output_producer.empty();
+    std::unordered_map<int, int> tid2out;
+    size_t n_part = 0;
+    if (do_part3d || do_part2d || do_app_part) {
+      auto const& ev_map = mgr.get_data<larcv::EventSparseTensor2D>(_trackid2output_producer);
+      if (!ev_map.as_vector().empty())
+        for (auto const& vox : ev_map.as_vector().front().as_vector())
+          tid2out[(int)vox.id()] = (int)vox.value();
+      n_part = mgr.get_data<larcv::EventParticle>(_particle_producer).as_vector().size();
+    }
+    auto particle_of = [&](int tid) {
+      auto it = tid2out.find(std::abs(tid));
+      return (it == tid2out.end() || it->second >= (int)n_part) ? -1 : it->second;
+    };
+    std::vector<larcv::VoxelSetArray> part3d(do_part3d ? _num_vol : 0);
+    for (auto& vsa : part3d)
+      vsa.resize(n_part);
+    std::vector<larcv::VoxelSet> left3d(do_part3d ? _num_vol : 0);
+    // per (particle, drift volume): electrons and electron-weighted (apparent x - true x)
+    std::vector<double> shift_w(do_app_part ? n_part * _num_vol : 0, 0.);
+    std::vector<double> shift_d(do_app_part ? n_part * _num_vol : 0, 0.);
+    // pixel -> (particle -> electrons), particle -1 = no particle
+    std::vector<std::unordered_map<larcv::VoxelID_t, std::unordered_map<int, float>>> part2d(
+      do_part2d ? _meta_v.size() : 0);
 
     std::vector<larcv::VoxelSet> vs_v(_meta_v.size());
     std::vector<larcv::VoxelSet> vs3d_ne(_num_vol), vs3d_e(_num_vol);
@@ -166,6 +268,20 @@ namespace larcv {
             if (vid != larcv::kINVALID_VOXELID) {
               vs3d_ne[_ch_vol[ch]].emplace(vid, ide.numElectrons, true);
               vs3d_e[_ch_vol[ch]].emplace(vid, ide.energy, true);
+              if (do_part3d || do_app_part) {
+                int out = particle_of(_use_orig_trackid ? ide.origTrackID : ide.trackID);
+                if (do_part3d) {
+                  if (out >= 0)
+                    part3d[_ch_vol[ch]].writeable_voxel_set(out).emplace(vid, ide.numElectrons, true);
+                  else
+                    left3d[_ch_vol[ch]].emplace(vid, ide.numElectrons, true);
+                }
+                if (do_app_part && out >= 0) {
+                  size_t k = (size_t)out * _num_vol + (size_t)_ch_vol[ch];
+                  shift_w[k] += ide.numElectrons;
+                  shift_d[k] += ide.numElectrons * (x_app - ide.x);
+                }
+              }
             }
           }
           if (do3d_true) {
@@ -184,6 +300,12 @@ namespace larcv {
             int tid = (_use_orig_trackid ? ide.origTrackID : ide.trackID);
             trk_m[tid] += ide.numElectrons;
           }
+        }
+        if (do_part2d) {
+          auto& part_m = part2d[plane][pid];
+          for (auto const& ide : tdc_ides.second)
+            part_m[particle_of(_use_orig_trackid ? ide.origTrackID : ide.trackID)] +=
+              ide.numElectrons;
         }
       }
     }
@@ -219,6 +341,49 @@ namespace larcv {
     }
     if (do3d_true)
       mgr.get_data<larcv::EventSparseTensor3D>(_output3d_true_producer).set(vs3d_true, meta3d);
+
+    // ---- particle-level truth outputs ----
+    if (do_part3d) {
+      for (size_t v = 0; v < _num_vol; ++v) {
+        std::string name = _particle_cluster3d_producer + "_dv" + std::to_string(v);
+        auto& ev_cl = mgr.get_data<larcv::EventClusterVoxel3D>(name);
+        ev_cl.meta(meta3d);
+        ev_cl.resize(n_part);
+        for (size_t k = 0; k < n_part; ++k)
+          ev_cl.writeable_voxel_set(k).emplace(part3d[v].voxel_set(k), false);
+        mgr.get_data<larcv::EventSparseTensor3D>(name + "_leftover").set(left3d[v], meta3d);
+      }
+    }
+    if (do_part2d) {
+      auto& ev_p2d = mgr.get_data<larcv::EventSparseTensor2D>(_particle_pixel2d_producer);
+      for (size_t p = 0; p < _meta_v.size(); ++p) {
+        larcv::VoxelSet vs_p;
+        for (auto const& pix : part2d[p]) {
+          int best = -1;
+          float best_ne = -1.;
+          for (auto const& t : pix.second)
+            if (t.second > best_ne) {
+              best_ne = t.second;
+              best = t.first;
+            }
+          if (best >= 0) vs_p.emplace(pix.first, (float)best, false);
+        }
+        ev_p2d.emplace(std::move(vs_p), larcv::ImageMeta(_meta_v[p]));
+      }
+    }
+    if (!_apparent_particle_producer.empty()) {
+      std::vector<larcv::Particle> parts =
+        mgr.get_data<larcv::EventParticle>(_particle_producer).as_vector();
+      for (size_t k = 0; k < parts.size(); ++k) {
+        auto& part = parts[k];
+        int pk = (k < n_part) ? (int)k : -1;
+        part.position(apparent_vertex(part.position(), pk, shift_w, shift_d));
+        part.end_position(apparent_vertex(part.end_position(), pk, shift_w, shift_d));
+        part.first_step(apparent_vertex(part.first_step(), pk, shift_w, shift_d));
+        part.last_step(apparent_vertex(part.last_step(), pk, shift_w, shift_d));
+      }
+      mgr.get_data<larcv::EventParticle>(_apparent_particle_producer).emplace(std::move(parts));
+    }
 
     return true;
   }
